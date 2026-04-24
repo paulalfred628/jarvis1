@@ -30,6 +30,7 @@ interface PreferencesResponse {
   user_name: string;
   honorific: string;
   calendar_accounts: string;
+  user_bio: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -148,6 +149,11 @@ function buildPanelHTML(): string {
             <textarea id="input-calendar-accounts" rows="2" placeholder="auto (or comma-separated emails)"></textarea>
           </div>
 
+          <div class="settings-field">
+            <label>About You</label>
+            <textarea id="input-user-bio" rows="4" placeholder="Brief bio so JARVIS knows who you are — profession, interests, ongoing projects, etc."></textarea>
+          </div>
+
           <div class="settings-actions">
             <button class="settings-btn primary" id="btn-save-prefs">Save Preferences</button>
           </div>
@@ -242,9 +248,11 @@ async function loadPreferences() {
     const nameEl = document.getElementById("input-user-name") as HTMLInputElement;
     const honEl = document.getElementById("input-honorific") as HTMLSelectElement;
     const calEl = document.getElementById("input-calendar-accounts") as HTMLTextAreaElement;
+    const bioEl = document.getElementById("input-user-bio") as HTMLTextAreaElement;
     if (nameEl) nameEl.value = prefs.user_name || "";
     if (honEl) honEl.value = prefs.honorific || "sir";
     if (calEl) calEl.value = prefs.calendar_accounts || "auto";
+    if (bioEl) bioEl.value = prefs.user_bio || "";
   } catch (e) {
     console.error("[settings] failed to load preferences:", e);
   }
@@ -306,7 +314,8 @@ function wireEvents() {
     const user_name = (document.getElementById("input-user-name") as HTMLInputElement).value.trim();
     const honorific = (document.getElementById("input-honorific") as HTMLSelectElement).value;
     const calendar_accounts = (document.getElementById("input-calendar-accounts") as HTMLTextAreaElement).value.trim();
-    await apiPost("/api/settings/preferences", { user_name, honorific, calendar_accounts });
+    const user_bio = (document.getElementById("input-user-bio") as HTMLTextAreaElement).value.trim();
+    await apiPost("/api/settings/preferences", { user_name, honorific, calendar_accounts, user_bio });
     await loadStatus();
   });
 
