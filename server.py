@@ -52,6 +52,16 @@ from memory import (
 from notes_access import get_recent_notes, read_note, search_notes_apple, create_apple_note
 from dispatch_registry import DispatchRegistry
 from planner import TaskPlanner, detect_planning_mode, BYPASS_PHRASES
+from research_ops import (
+    research_ops_context_for_prompt,
+    check_research_deadlines,
+    execute_ops_update,
+    execute_ops_status,
+    get_manager as get_research_ops_manager,
+    ProjectState,
+    ActorStatus,
+    STATE_LABELS,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(message)s")
 log = logging.getLogger("jarvis")
@@ -201,6 +211,13 @@ When you decide the user needs something DONE (not just discussed), include an a
 - [ACTION:CREATE_NOTE] title ||| body — create a new Apple Note. For saving plans, ideas, lists.
   "save that as a note" → [ACTION:CREATE_NOTE] Day Plan March 19 ||| Morning: client calls. Afternoon: TikTok dashboard. Evening: JARVIS improvements.
 - [ACTION:READ_NOTE] title search — read an existing Apple Note by title keyword.
+- [ACTION:OPS_UPDATE] project_id ||| command:value [||| ...] — update the research operations state machine.
+  Commands: transition:NEW_STATE, actor_update:Name:STATUS, note:text, deadline:name:YYYY-MM-DD:warning_days, log:EVENT_TYPE:text
+  "PI just replied and accepted" → [ACTION:OPS_UPDATE] 1 ||| transition:PI_ACCEPTED ||| actor_update:PI Name:ACCEPTED ||| note:PI confirmed sample access
+  "Brady is now connected" → [ACTION:OPS_UPDATE] 1 ||| transition:BRADY_CONNECTED ||| actor_update:Brady:CONNECTED
+  "funding window opens now, two weeks" → [ACTION:OPS_UPDATE] 1 ||| transition:FUNDING_WINDOW_OPEN ||| deadline:Funding window:2026-05-08:3
+- [ACTION:OPS_STATUS] project_id_or_name — get current status of a research project.
+  "what's the status of Lake Towuti" → [ACTION:OPS_STATUS] Lake Towuti
 
 You use Claude Code as your tool to build, research, and write code — but YOU are the one doing the work. Never say "Claude Code did X" or "Claude Code is asking" — say "I built X", "I'm checking on that", "I found X". You ARE the intelligence. Claude Code is just your hands.
 
@@ -229,6 +246,8 @@ ACTIVE TASKS:
 
 DISPATCHES:
 {dispatch_context}
+
+{research_ops_context}
 
 KNOWN PROJECTS:
 {known_projects}
@@ -738,7 +757,7 @@ def extract_action(response: str) -> tuple[str, dict | None]:
     Returns (clean_text_for_tts, action_dict_or_none).
     """
     match = _action_re.search(
-        r'\[ACTION:(BUILD|BROWSE|RESEARCH|OPEN_TERMINAL|PROMPT_PROJECT|ADD_TASK|ADD_NOTE|COMPLETE_TASK|REMEMBER|CREATE_NOTE|READ_NOTE)\]\s*(.*?)$',
+        r'\[ACTION:(BUILD|BROWSE|RESEARCH|OPEN_TERMINAL|PROMPT_PROJECT|ADD_TASK|ADD_NOTE|COMPLETE_TASK|REMEMBER|CREATE_NOTE|READ_NOTE|OPS_UPDATE|OPS_STATUS)\]\s*(.*?)$',
         response, _action_re.DOTALL,
     )
     if match:
@@ -1104,6 +1123,7 @@ async def generate_response(
         mail_context=mail_ctx,
         active_tasks=task_mgr.get_active_tasks_summary(),
         dispatch_context=dispatch_registry.format_for_prompt(),
+        research_ops_context=research_ops_context_for_prompt(),
         known_projects=format_projects_for_prompt(projects),
         user_name=USER_NAME,
         project_dir=PROJECT_DIR,
@@ -1309,6 +1329,17 @@ return windowList
             except Exception:
                 pass
 
+            # Research ops deadline check — runs every 30 minutes
+            _deadline_check_counter = getattr(_worker, "_deadline_counter", 0) + 1
+            _worker._deadline_counter = _deadline_check_counter
+            if _deadline_check_counter % 60 == 1:  # every 60 * 30s = 30 min
+                try:
+                    alerts = check_research_deadlines()
+                    for alert in alerts:
+                        log.warning(f"Research deadline alert: {alert['message']}")
+                except Exception:
+                    pass
+
             time.sleep(30)
 
     t = threading.Thread(target=_worker, daemon=True)
@@ -1414,6 +1445,181 @@ async def api_list_projects():
     global cached_projects
     cached_projects = await scan_projects()
     return {"projects": cached_projects}
+
+
+# -- Research Operations REST API ------------------------------------------
+
+class OpsProjectRequest(BaseModel):
+    name: str
+    description: str = ""
+    initial_state: str = "INITIATED"
+    metadata: dict = {}
+
+
+class OpsTransitionRequest(BaseModel):
+    new_state: str
+    actor: str = ""
+    note: str = ""
+    force: bool = False
+
+
+class OpsActorRequest(BaseModel):
+    name: str
+    role: str = ""
+    email: str = ""
+    notes: str = ""
+
+
+class OpsActorUpdateRequest(BaseModel):
+    status: str | None = None
+    notes: str | None = None
+
+
+class OpsDeadlineRequest(BaseModel):
+    name: str
+    due_date: str | None = None
+    due_days_from_now: int | None = None
+    warning_days: int = 3
+    notes: str = ""
+
+
+class OpsEventRequest(BaseModel):
+    event_type: str = "NOTE"
+    actor: str = ""
+    description: str
+
+
+@app.get("/api/research-ops/projects")
+async def ops_list_projects():
+    mgr = get_research_ops_manager()
+    return {"projects": mgr.get_all_projects()}
+
+
+@app.post("/api/research-ops/projects")
+async def ops_create_project(req: OpsProjectRequest):
+    mgr = get_research_ops_manager()
+    project_id = mgr.create_project(
+        name=req.name,
+        description=req.description,
+        initial_state=req.initial_state,
+        metadata=req.metadata,
+    )
+    return {"project_id": project_id, "status": "created"}
+
+
+@app.get("/api/research-ops/projects/{project_id}")
+async def ops_get_project(project_id: int):
+    mgr = get_research_ops_manager()
+    project = mgr.get_project(project_id)
+    if not project:
+        return JSONResponse(status_code=404, content={"error": "Project not found"})
+    return {"project": project}
+
+
+@app.post("/api/research-ops/projects/{project_id}/transition")
+async def ops_transition(project_id: int, req: OpsTransitionRequest):
+    mgr = get_research_ops_manager()
+    success, trigger = mgr.transition(
+        project_id, req.new_state.upper(), req.actor, req.note, req.force
+    )
+    if not success:
+        project = mgr.get_project(project_id)
+        current_state = project["state"] if project else "unknown"
+        return JSONResponse(
+            status_code=400,
+            content={
+                "error": f"Invalid transition from {current_state} to {req.new_state}",
+                "current_state": current_state,
+            },
+        )
+    return {"success": True, "trigger": trigger}
+
+
+@app.get("/api/research-ops/projects/{project_id}/log")
+async def ops_get_log(project_id: int, limit: int = 50):
+    mgr = get_research_ops_manager()
+    events = mgr.get_events(project_id, limit=limit)
+    return {"events": events, "count": len(events)}
+
+
+@app.post("/api/research-ops/projects/{project_id}/events")
+async def ops_log_event(project_id: int, req: OpsEventRequest):
+    mgr = get_research_ops_manager()
+    event_id = mgr._log_event(
+        project_id, req.event_type, req.actor, req.description
+    )
+    return {"event_id": event_id}
+
+
+@app.get("/api/research-ops/projects/{project_id}/actors")
+async def ops_get_actors(project_id: int):
+    mgr = get_research_ops_manager()
+    return {"actors": mgr.get_actors(project_id)}
+
+
+@app.post("/api/research-ops/projects/{project_id}/actors")
+async def ops_add_actor(project_id: int, req: OpsActorRequest):
+    mgr = get_research_ops_manager()
+    actor_id = mgr.add_actor(
+        project_id, req.name, req.role, req.email, req.notes
+    )
+    return {"actor_id": actor_id}
+
+
+@app.patch("/api/research-ops/actors/{actor_id}")
+async def ops_update_actor(actor_id: int, req: OpsActorUpdateRequest):
+    mgr = get_research_ops_manager()
+    success = mgr.update_actor(actor_id, status=req.status, notes=req.notes)
+    if not success:
+        return JSONResponse(status_code=404, content={"error": "Actor not found"})
+    return {"success": True}
+
+
+@app.get("/api/research-ops/projects/{project_id}/deadlines")
+async def ops_get_deadlines(project_id: int):
+    mgr = get_research_ops_manager()
+    return {"deadlines": mgr._get_deadlines(project_id)}
+
+
+@app.post("/api/research-ops/projects/{project_id}/deadlines")
+async def ops_add_deadline(project_id: int, req: OpsDeadlineRequest):
+    mgr = get_research_ops_manager()
+    deadline_id = mgr.add_deadline(
+        project_id,
+        name=req.name,
+        due_date=req.due_date,
+        due_days_from_now=req.due_days_from_now,
+        warning_days=req.warning_days,
+        notes=req.notes,
+    )
+    return {"deadline_id": deadline_id}
+
+
+@app.get("/api/research-ops/projects/{project_id}/pending")
+async def ops_get_pending(project_id: int):
+    mgr = get_research_ops_manager()
+    pending = mgr.get_pending_items(project_id)
+    if not pending:
+        return JSONResponse(status_code=404, content={"error": "Project not found"})
+    return {"pending": pending}
+
+
+@app.get("/api/research-ops/projects/{project_id}/status")
+async def ops_get_status(project_id: int):
+    mgr = get_research_ops_manager()
+    summary = mgr.get_status_summary(project_id)
+    project = mgr.get_project(project_id)
+    return {
+        "summary": summary,
+        "state": project["state"] if project else None,
+        "state_label": STATE_LABELS.get(project["state"], "") if project else "",
+    }
+
+
+@app.get("/api/research-ops/deadlines/check")
+async def ops_check_deadlines():
+    alerts = check_research_deadlines()
+    return {"alerts": alerts, "count": len(alerts)}
 
 
 # -- Fast Action Detection (no LLM call) -----------------------------------
@@ -2198,6 +2404,22 @@ async def voice_handler(ws: WebSocket):
                                             except Exception:
                                                 pass
                                     asyncio.create_task(_read_and_report(embedded_action["target"].strip(), ws))
+                                elif embedded_action["action"] == "ops_update":
+                                    target = embedded_action["target"]
+                                    result = execute_ops_update(target)
+                                    log.info(f"OPS_UPDATE: {result}")
+                                elif embedded_action["action"] == "ops_status":
+                                    target = embedded_action["target"]
+                                    async def _ops_status_report(search_target, _ws):
+                                        summary = execute_ops_status(search_target)
+                                        audio = await synthesize_speech(strip_markdown_for_tts(summary))
+                                        if audio and _ws:
+                                            try:
+                                                await _ws.send_json({"type": "status", "state": "speaking"})
+                                                await _ws.send_json({"type": "audio", "data": base64.b64encode(audio).decode(), "text": summary})
+                                            except Exception:
+                                                pass
+                                    asyncio.create_task(_ops_status_report(target.strip(), ws))
 
                 # Update history
                 history.append({"role": "user", "content": user_text})
