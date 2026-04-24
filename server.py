@@ -34,7 +34,7 @@ from typing import Optional
 
 import anthropic
 import httpx
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -52,6 +52,11 @@ from memory import (
 from notes_access import get_recent_notes, read_note, search_notes_apple, create_apple_note
 from dispatch_registry import DispatchRegistry
 from planner import TaskPlanner, detect_planning_mode, BYPASS_PHRASES
+from monetization import (
+    check_quota, record_api_call, get_subscription_status,
+    validate_license_key, create_stripe_checkout, handle_stripe_webhook,
+    get_db as get_subscription_db,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(message)s")
 log = logging.getLogger("jarvis")
@@ -1207,6 +1212,7 @@ def track_usage(response):
     _session_tokens["output"] += out
     _session_tokens["api_calls"] += 1
     _append_usage_entry(inp, out, "api")
+    record_api_call()
 
 
 def get_usage_summary() -> str:
@@ -1898,6 +1904,19 @@ async def voice_handler(ws: WebSocket):
             log.info(f"User: {user_text}")
             await ws.send_json({"type": "status", "state": "thinking"})
 
+            # Quota enforcement
+            _quota_ok, _quota_msg = check_quota()
+            if not _quota_ok:
+                log.warning(f"Quota exceeded: {_quota_msg}")
+                tts_quota = strip_markdown_for_tts(_quota_msg)
+                _audio = await synthesize_speech(tts_quota)
+                if _audio:
+                    await ws.send_json({"type": "audio", "data": base64.b64encode(_audio).decode(), "text": _quota_msg})
+                else:
+                    await ws.send_json({"type": "text", "text": _quota_msg})
+                await ws.send_json({"type": "status", "state": "idle"})
+                continue
+
             # Lazy project scan on first message
             global cached_projects
             if not cached_projects:
@@ -2392,6 +2411,52 @@ async def api_save_preferences(body: PreferencesUpdate):
     _write_env_key("CALENDAR_ACCOUNTS", body.calendar_accounts)
     _write_env_key("USER_BIO", body.user_bio)
     return {"success": True}
+
+# ---------------------------------------------------------------------------
+# Subscription / Monetization endpoints
+# ---------------------------------------------------------------------------
+
+class LicenseActivation(BaseModel):
+    license_key: str
+
+class CheckoutRequest(BaseModel):
+    tier: str
+    success_url: str = "http://localhost:5173"
+    cancel_url: str = "http://localhost:5173"
+
+@app.get("/api/subscription/status")
+async def api_subscription_status():
+    """Return current subscription tier, usage, and quota."""
+    return get_subscription_status()
+
+@app.post("/api/subscription/activate")
+async def api_subscription_activate(body: LicenseActivation):
+    """Activate a JARVIS license key (offline validation)."""
+    valid, tier, error = validate_license_key(body.license_key)
+    if not valid:
+        return JSONResponse({"success": False, "error": error}, status_code=400)
+    get_subscription_db().set_license(body.license_key.strip().upper(), tier)
+    return {"success": True, "tier": tier, "tier_name": tier.capitalize()}
+
+@app.post("/api/subscription/create-checkout")
+async def api_create_checkout(body: CheckoutRequest):
+    """Create a Stripe Checkout session for tier upgrade."""
+    if body.tier not in ("pro", "enterprise"):
+        return JSONResponse({"error": "Invalid tier"}, status_code=400)
+    result = await create_stripe_checkout(body.tier, body.success_url, body.cancel_url)
+    if "error" in result:
+        return JSONResponse(result, status_code=400)
+    return result
+
+@app.post("/api/subscription/webhook")
+async def api_stripe_webhook(request: Request):
+    """Stripe webhook handler — updates subscription state on payment events."""
+    payload = await request.body()
+    sig = request.headers.get("stripe-signature", "")
+    result = await handle_stripe_webhook(payload, sig)
+    if "error" in result:
+        return JSONResponse(result, status_code=400)
+    return result
 
 # ---------------------------------------------------------------------------
 # Control endpoints (restart, fix-self)

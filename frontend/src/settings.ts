@@ -33,6 +33,20 @@ interface PreferencesResponse {
   user_bio: string;
 }
 
+interface SubscriptionStatus {
+  tier: string;
+  tier_name: string;
+  badge_color: string;
+  price_monthly: number;
+  description: string;
+  monthly_calls: number;
+  monthly_limit: number | null;
+  concurrent_builds: number;
+  email: string | null;
+  at_limit: boolean;
+  percent_used: number;
+}
+
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
@@ -159,6 +173,42 @@ function buildPanelHTML(): string {
           </div>
         </section>
 
+        <!-- Subscription -->
+        <section class="settings-section" id="section-subscription">
+          <h3>Subscription</h3>
+
+          <div class="sub-plan-row">
+            <span class="sub-badge" id="sub-badge">Free</span>
+            <span class="sub-desc" id="sub-desc">Loading…</span>
+          </div>
+
+          <div class="sub-usage" id="sub-usage-wrap" style="display:none">
+            <div class="sub-usage-label">
+              <span id="sub-calls-used">0</span> / <span id="sub-calls-limit">500</span> interactions this month
+            </div>
+            <div class="sub-usage-bar">
+              <div class="sub-usage-fill" id="sub-usage-fill" style="width:0%"></div>
+            </div>
+          </div>
+
+          <div id="sub-upgrade-panel">
+            <p class="sub-upgrade-label">Unlock unlimited interactions and all features:</p>
+            <div class="sub-upgrade-btns">
+              <button class="settings-btn primary" id="btn-upgrade-pro">Upgrade to Pro — $29/mo</button>
+              <button class="settings-btn" id="btn-upgrade-enterprise">Enterprise — $99/mo</button>
+            </div>
+          </div>
+
+          <div class="settings-field" style="margin-top:12px">
+            <label>License Key</label>
+            <div class="settings-input-row">
+              <input type="text" id="input-license-key" placeholder="JARVIS-PRO-XXXX-XXXX" style="font-family:monospace;text-transform:uppercase" />
+              <button class="settings-btn" id="btn-activate-license">Activate</button>
+            </div>
+            <span class="sub-license-status" id="sub-license-status"></span>
+          </div>
+        </section>
+
         <!-- System Info -->
         <section class="settings-section" id="section-sysinfo">
           <h3>System Info</h3>
@@ -258,6 +308,48 @@ async function loadPreferences() {
   }
 }
 
+async function loadSubscription() {
+  try {
+    const sub = await apiGet<SubscriptionStatus>("/api/subscription/status");
+
+    const badge = document.getElementById("sub-badge");
+    if (badge) {
+      badge.textContent = sub.tier_name;
+      badge.style.background = sub.badge_color;
+    }
+
+    const desc = document.getElementById("sub-desc");
+    if (desc) desc.textContent = sub.description;
+
+    // Usage bar (only for limited tiers)
+    const usageWrap = document.getElementById("sub-usage-wrap");
+    if (usageWrap) {
+      if (sub.monthly_limit !== null) {
+        usageWrap.style.display = "";
+        const used = document.getElementById("sub-calls-used");
+        const limit = document.getElementById("sub-calls-limit");
+        const fill = document.getElementById("sub-usage-fill") as HTMLElement | null;
+        if (used) used.textContent = String(sub.monthly_calls);
+        if (limit) limit.textContent = String(sub.monthly_limit);
+        if (fill) {
+          fill.style.width = `${sub.percent_used}%`;
+          fill.style.background = sub.at_limit ? "#ef4444" : sub.percent_used > 80 ? "#f59e0b" : "#3b82f6";
+        }
+      } else {
+        usageWrap.style.display = "none";
+      }
+    }
+
+    // Hide upgrade panel if already on paid plan
+    const upgradePanel = document.getElementById("sub-upgrade-panel");
+    if (upgradePanel) {
+      upgradePanel.style.display = sub.tier === "free" ? "" : "none";
+    }
+  } catch (e) {
+    console.error("[settings] failed to load subscription:", e);
+  }
+}
+
 function wireEvents() {
   // Close
   document.getElementById("settings-close")?.addEventListener("click", closeSettings);
@@ -321,6 +413,62 @@ function wireEvents() {
 
   // Setup next button
   document.getElementById("btn-setup-next")?.addEventListener("click", advanceSetup);
+
+  // Activate license key
+  document.getElementById("btn-activate-license")?.addEventListener("click", async () => {
+    const key = (document.getElementById("input-license-key") as HTMLInputElement).value.trim().toUpperCase();
+    const statusEl = document.getElementById("sub-license-status");
+    if (!key) return;
+    if (statusEl) { statusEl.textContent = "Validating…"; statusEl.style.color = "#f59e0b"; }
+    try {
+      const result = await apiPost<{ success: boolean; tier?: string; tier_name?: string; error?: string }>(
+        "/api/subscription/activate",
+        { license_key: key }
+      );
+      if (result.success) {
+        if (statusEl) { statusEl.textContent = `✓ ${result.tier_name} activated`; statusEl.style.color = "#22c55e"; }
+        await loadSubscription();
+      } else {
+        if (statusEl) { statusEl.textContent = `✗ ${result.error}`; statusEl.style.color = "#ef4444"; }
+      }
+    } catch {
+      if (statusEl) { statusEl.textContent = "Error — check connection"; statusEl.style.color = "#ef4444"; }
+    }
+  });
+
+  // Stripe checkout — Pro
+  document.getElementById("btn-upgrade-pro")?.addEventListener("click", async () => {
+    try {
+      const result = await apiPost<{ checkout_url?: string; error?: string }>(
+        "/api/subscription/create-checkout",
+        { tier: "pro", success_url: window.location.origin, cancel_url: window.location.origin }
+      );
+      if (result.checkout_url) {
+        window.open(result.checkout_url, "_blank");
+      } else {
+        alert(result.error || "Stripe checkout unavailable. Activate a license key instead.");
+      }
+    } catch {
+      alert("Could not reach server. Try again.");
+    }
+  });
+
+  // Stripe checkout — Enterprise
+  document.getElementById("btn-upgrade-enterprise")?.addEventListener("click", async () => {
+    try {
+      const result = await apiPost<{ checkout_url?: string; error?: string }>(
+        "/api/subscription/create-checkout",
+        { tier: "enterprise", success_url: window.location.origin, cancel_url: window.location.origin }
+      );
+      if (result.checkout_url) {
+        window.open(result.checkout_url, "_blank");
+      } else {
+        alert(result.error || "Stripe checkout unavailable. Activate a license key instead.");
+      }
+    } catch {
+      alert("Could not reach server. Try again.");
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -407,6 +555,7 @@ export async function openSettings() {
   // Load data
   const status = await loadStatus();
   await loadPreferences();
+  await loadSubscription();
 
   // Check for first-time setup
   if (status && !status.env_keys_set.anthropic) {
