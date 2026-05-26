@@ -8,6 +8,14 @@ Three systems:
 
 Everything stored in SQLite. Relevant memories injected into every LLM call
 so JARVIS gets smarter over time.
+
+Memory lifecycle:
+  - All memories enter as provisional (stability=0.1), invisible to the LLM.
+  - Each time a memory is recalled in a *different* conversation context,
+    stability increases by 0.2.
+  - Once stability >= 0.4, the memory graduates to the canonical layer and
+    begins appearing in LLM context.
+  - Provisional memories unseen for 14 days are pruned automatically.
 """
 
 import json
@@ -21,6 +29,10 @@ log = logging.getLogger("jarvis.memory")
 
 DB_PATH = Path(__file__).parent / "data" / "jarvis.db"
 
+CANONICAL_THRESHOLD = 0.4
+STABILITY_STEP = 0.2
+DECAY_DAYS = 14
+
 
 def _get_db() -> sqlite3.Connection:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -31,7 +43,7 @@ def _get_db() -> sqlite3.Connection:
 
 
 def init_db():
-    """Create tables if they don't exist."""
+    """Create tables if they don't exist, and migrate existing schemas."""
     conn = _get_db()
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS memories (
@@ -40,6 +52,9 @@ def init_db():
             content TEXT NOT NULL,
             source TEXT DEFAULT '',      -- what conversation/context it came from
             importance INTEGER DEFAULT 5, -- 1-10, higher = more important
+            stability REAL DEFAULT 0.1,  -- 0.0-1.0; >= 0.4 = canonical, visible to LLM
+            context_id TEXT DEFAULT '[]', -- JSON array of session IDs that reinforced this
+            context_count INTEGER DEFAULT 0,
             created_at REAL NOT NULL,
             last_accessed REAL,
             access_count INTEGER DEFAULT 0
@@ -85,6 +100,25 @@ def init_db():
             content='notes', content_rowid='id'
         );
     """)
+
+    # Migrate existing databases that predate the stability columns
+    for col, defn in [
+        ("stability", "REAL DEFAULT 0.1"),
+        ("context_id", "TEXT DEFAULT '[]'"),
+        ("context_count", "INTEGER DEFAULT 0"),
+    ]:
+        try:
+            conn.execute(f"ALTER TABLE memories ADD COLUMN {col} {defn}")
+            conn.commit()
+        except sqlite3.OperationalError:
+            pass  # Column already exists
+
+    # Existing memories that were stored before this system existed are
+    # trusted — graduate them directly to canonical so they're not lost.
+    conn.execute(
+        "UPDATE memories SET stability = 1.0 WHERE stability IS NULL OR (stability = 0.1 AND access_count > 0)"
+    )
+    conn.commit()
     conn.close()
     log.info("Memory database initialized")
 
@@ -93,81 +127,140 @@ def init_db():
 # Memories — facts JARVIS learns
 # ---------------------------------------------------------------------------
 
-def remember(content: str, mem_type: str = "fact", source: str = "", importance: int = 5) -> int:
-    """Store a memory. Returns the memory ID."""
+def remember(content: str, mem_type: str = "fact", source: str = "",
+             importance: int = 5, context_id: str = "") -> int:
+    """Store a memory as provisional. Returns the memory ID."""
     conn = _get_db()
+    initial_contexts = json.dumps([context_id] if context_id else [])
     cur = conn.execute(
-        "INSERT INTO memories (type, content, source, importance, created_at) VALUES (?, ?, ?, ?, ?)",
-        (mem_type, content, source, importance, time.time())
+        """INSERT INTO memories
+           (type, content, source, importance, stability, context_id, context_count, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        (mem_type, content, source, importance, 0.1, initial_contexts,
+         1 if context_id else 0, time.time())
     )
     mem_id = cur.lastrowid
-    # Update FTS
     conn.execute(
         "INSERT INTO memory_fts (rowid, content, type, source) VALUES (?, ?, ?, ?)",
         (mem_id, content, mem_type, source)
     )
     conn.commit()
     conn.close()
-    log.info(f"Stored memory [{mem_type}]: {content[:60]}")
+    log.info(f"Stored provisional memory [{mem_type}]: {content[:60]}")
     return mem_id
+
+
+def reinforce(mem_id: int, current_context_id: str):
+    """Increase stability when a memory proves relevant in a new conversation context."""
+    if not current_context_id:
+        return
+    conn = _get_db()
+    row = conn.execute(
+        "SELECT stability, context_id FROM memories WHERE id = ?", (mem_id,)
+    ).fetchone()
+    if not row:
+        conn.close()
+        return
+
+    seen = set(json.loads(row["context_id"] or "[]"))
+    if current_context_id in seen:
+        conn.execute(
+            "UPDATE memories SET last_accessed = ?, access_count = access_count + 1 WHERE id = ?",
+            (time.time(), mem_id)
+        )
+        conn.commit()
+        conn.close()
+        return
+
+    seen.add(current_context_id)
+    new_stability = min(1.0, (row["stability"] or 0.1) + STABILITY_STEP)
+    conn.execute(
+        """UPDATE memories
+           SET stability = ?, context_id = ?, context_count = context_count + 1,
+               last_accessed = ?, access_count = access_count + 1
+           WHERE id = ?""",
+        (new_stability, json.dumps(list(seen)), time.time(), mem_id)
+    )
+    conn.commit()
+    conn.close()
+    if new_stability >= CANONICAL_THRESHOLD:
+        log.info(f"Memory {mem_id} graduated to canonical (stability={new_stability:.1f})")
+
+
+def decay_stale_novelties(days: int = DECAY_DAYS):
+    """Drop provisional memories that haven't been reinforced within the decay window."""
+    cutoff = time.time() - (days * 86400)
+    conn = _get_db()
+    result = conn.execute(
+        """DELETE FROM memories
+           WHERE stability < ? AND created_at < ? AND access_count < 2""",
+        (CANONICAL_THRESHOLD, cutoff)
+    )
+    deleted = result.rowcount
+    conn.commit()
+    conn.close()
+    if deleted:
+        log.info(f"Pruned {deleted} stale provisional memories")
 
 
 def _sanitize_fts_query(query: str) -> str:
     """Clean a query string for FTS5 — remove special characters that break it."""
-    # Remove apostrophes, quotes, and FTS operators
     cleaned = query.replace("'", "").replace('"', "").replace("*", "").replace("-", " ")
-    # Take meaningful words only
     words = [w for w in cleaned.split() if len(w) > 2]
     if not words:
         return ""
-    # Join with OR for broader matching
     return " OR ".join(words[:5])
 
 
-def recall(query: str, limit: int = 5) -> list[dict]:
-    """Search memories by relevance. Returns most relevant matches."""
+def recall(query: str, limit: int = 5, context_id: str = "",
+           include_provisional: bool = False) -> list[dict]:
+    """Search canonical memories by relevance. Reinforces each hit against the current context."""
     fts_query = _sanitize_fts_query(query)
     if not fts_query:
         return []
+
+    stability_floor = 0.0 if include_provisional else CANONICAL_THRESHOLD
     conn = _get_db()
     try:
         results = conn.execute("""
-            SELECT m.id, m.type, m.content, m.importance, m.created_at, m.access_count
+            SELECT m.id, m.type, m.content, m.importance, m.stability,
+                   m.created_at, m.access_count
             FROM memory_fts f
             JOIN memories m ON f.rowid = m.id
             WHERE memory_fts MATCH ?
+              AND m.stability >= ?
             ORDER BY rank
             LIMIT ?
-        """, (fts_query, limit)).fetchall()
+        """, (fts_query, stability_floor, limit)).fetchall()
     except Exception:
         results = []
 
-    # Update access counts
-    for r in results:
-        conn.execute(
-            "UPDATE memories SET last_accessed = ?, access_count = access_count + 1 WHERE id = ?",
-            (time.time(), r["id"])
-        )
-    conn.commit()
     conn.close()
+
+    # Reinforce each result (opens its own connection per memory)
+    for r in results:
+        reinforce(r["id"], context_id)
+
     return [dict(r) for r in results]
 
 
 def get_recent_memories(limit: int = 10) -> list[dict]:
-    """Get most recent memories."""
+    """Get most recent canonical memories."""
     conn = _get_db()
     results = conn.execute(
-        "SELECT * FROM memories ORDER BY created_at DESC LIMIT ?", (limit,)
+        "SELECT * FROM memories WHERE stability >= ? ORDER BY created_at DESC LIMIT ?",
+        (CANONICAL_THRESHOLD, limit)
     ).fetchall()
     conn.close()
     return [dict(r) for r in results]
 
 
 def get_important_memories(limit: int = 10) -> list[dict]:
-    """Get highest importance memories."""
+    """Get highest importance canonical memories."""
     conn = _get_db()
     results = conn.execute(
-        "SELECT * FROM memories ORDER BY importance DESC, access_count DESC LIMIT ?", (limit,)
+        "SELECT * FROM memories WHERE stability >= ? ORDER BY importance DESC, access_count DESC LIMIT ?",
+        (CANONICAL_THRESHOLD, limit)
     ).fetchall()
     conn.close()
     return [dict(r) for r in results]
@@ -316,12 +409,8 @@ def get_notes_by_topic(topic: str) -> list[dict]:
 # Context Builder — smart context for LLM calls
 # ---------------------------------------------------------------------------
 
-def build_memory_context(user_message: str) -> str:
-    """Build relevant context from memories, tasks, and notes for the LLM.
-
-    Searches for relevant memories based on what the user is talking about.
-    Fast — runs FTS queries, no heavy computation.
-    """
+def build_memory_context(user_message: str, context_id: str = "") -> str:
+    """Build relevant context from canonical memories, tasks, and notes for the LLM."""
     parts = []
 
     # Always include: open high-priority tasks
@@ -332,18 +421,21 @@ def build_memory_context(user_message: str) -> str:
                       for t in high_tasks[:5]]
         parts.append("HIGH PRIORITY TASKS:\n" + "\n".join(task_lines))
 
-    # Search memories relevant to what user is saying
+    # Search canonical memories relevant to what user is saying
     if len(user_message) > 5:
-        relevant = recall(user_message, limit=3)
+        relevant = recall(user_message, limit=3, context_id=context_id)
         if relevant:
             mem_lines = [f"  - [{m['type']}] {m['content']}" for m in relevant]
             parts.append("RELEVANT MEMORIES:\n" + "\n".join(mem_lines))
+    else:
+        relevant = []
 
-    # Recent important memories (always available)
+    # Recent important canonical memories
     important = get_important_memories(limit=3)
     if important:
+        relevant_contents = {m["content"] for m in relevant}
         imp_lines = [f"  - {m['content']}" for m in important
-                     if not any(m["content"] == r["content"] for r in (relevant if 'relevant' in dir() else []))]
+                     if m["content"] not in relevant_contents]
         if imp_lines:
             parts.append("KEY FACTS:\n" + "\n".join(imp_lines[:3]))
 
@@ -384,12 +476,10 @@ def format_plan_for_voice(tasks: list[dict], events: list[dict]) -> str:
 
     result = f"For tomorrow: {', '.join(parts)}. "
 
-    # List events first
     if events:
         for e in events[:3]:
             result += f"{e.get('start', '')} {e['title']}. "
 
-    # Then high priority tasks
     if tasks:
         for t in [t for t in tasks if t["priority"] == "high"][:2]:
             result += f"Priority: {t['title']}. "
@@ -402,11 +492,14 @@ def format_plan_for_voice(tasks: list[dict], events: list[dict]) -> str:
 # Memory extraction — learn from conversations
 # ---------------------------------------------------------------------------
 
-async def extract_memories(user_text: str, jarvis_response: str, anthropic_client) -> list[str]:
+async def extract_memories(user_text: str, jarvis_response: str, anthropic_client,
+                           context_id: str = "") -> list[str]:
     """After a conversation turn, extract any facts worth remembering.
 
     Uses Haiku to decide if anything in the exchange is worth storing.
-    Returns list of memories stored.
+    New memories enter as provisional (stability=0.1) and must be reinforced
+    across multiple sessions before appearing in LLM context.
+    Returns list of memory contents stored.
     """
     if not anthropic_client or len(user_text) < 15:
         return []
@@ -426,7 +519,6 @@ async def extract_memories(user_text: str, jarvis_response: str, anthropic_clien
         )
 
         text = response.content[0].text.strip()
-        # Parse JSON
         if text.startswith("["):
             items = json.loads(text)
             stored = []
@@ -437,6 +529,7 @@ async def extract_memories(user_text: str, jarvis_response: str, anthropic_clien
                         mem_type=item.get("type", "fact"),
                         source=user_text[:50],
                         importance=item.get("importance", 5),
+                        context_id=context_id,
                     )
                     stored.append(item["content"])
             return stored
