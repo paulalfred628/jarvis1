@@ -48,6 +48,7 @@ from memory import (
     remember, recall, get_open_tasks, create_task, complete_task, search_tasks,
     create_note, search_notes, get_tasks_for_date, build_memory_context,
     format_tasks_for_voice, extract_memories, get_important_memories,
+    decay_stale_novelties,
 )
 from notes_access import get_recent_notes, read_note, search_notes_apple, create_apple_note
 from dispatch_registry import DispatchRegistry
@@ -1080,6 +1081,7 @@ async def generate_response(
     task_mgr: ClaudeTaskManager,
     projects: list[dict],
     conversation_history: list[dict],
+    session_id: str = "",
 ) -> str:
     """Generate a JARVIS response using Anthropic API."""
     now = datetime.now()
@@ -1113,7 +1115,7 @@ async def generate_response(
         system += f"\n\nACTIVE LOOKUPS:\n{lookup_status}\nIf asked about progress, report this status."
 
     # Inject relevant memories and tasks
-    memory_ctx = build_memory_context(text)
+    memory_ctx = build_memory_context(text, context_id=session_id)
     if memory_ctx:
         system += f"\n\nJARVIS MEMORY:\n{memory_ctx}"
 
@@ -1327,6 +1329,7 @@ async def lifespan(application: FastAPI):
 
     # Start context refresh in a separate thread (never touches event loop)
     _refresh_context_sync()
+    decay_stale_novelties()
     log.info("JARVIS server starting")
 
     yield
@@ -1813,6 +1816,7 @@ async def voice_handler(ws: WebSocket):
     """
     await ws.accept()
     task_manager.register_websocket(ws)
+    session_id = str(id(ws))
     history: list[dict] = []
     work_session = WorkSession()
     planner = TaskPlanner()
@@ -1973,7 +1977,7 @@ async def voice_handler(ws: WebSocket):
                         # Quick chat — bypass claude -p, use Haiku
                         response_text = await generate_response(
                             user_text, anthropic_client, task_manager,
-                            cached_projects, history,
+                            cached_projects, history, session_id,
                         )
                     else:
                         # Send to claude -p (full power)
@@ -2075,7 +2079,7 @@ async def voice_handler(ws: WebSocket):
                         else:
                             response_text = await generate_response(
                                 user_text, anthropic_client, task_manager,
-                                cached_projects, history,
+                                cached_projects, history, session_id,
                             )
 
                             # Check for action tags embedded in LLM response
@@ -2172,7 +2176,7 @@ async def voice_handler(ws: WebSocket):
                                     except ValueError:
                                         pass
                                 elif embedded_action["action"] == "remember":
-                                    remember(embedded_action["target"].strip(), mem_type="fact", importance=7)
+                                    remember(embedded_action["target"].strip(), mem_type="fact", importance=7, context_id=session_id)
                                     log.info(f"Memory stored: {embedded_action['target'][:60]}")
                                 elif embedded_action["action"] == "create_note":
                                     target = embedded_action["target"]
@@ -2205,7 +2209,7 @@ async def voice_handler(ws: WebSocket):
 
                 # Extract memories in background (doesn't block response)
                 if anthropic_client and len(user_text) > 15:
-                    asyncio.create_task(extract_memories(user_text, response_text, anthropic_client))
+                    asyncio.create_task(extract_memories(user_text, response_text, anthropic_client, session_id))
 
                 # TTS
                 tts = strip_markdown_for_tts(response_text)
