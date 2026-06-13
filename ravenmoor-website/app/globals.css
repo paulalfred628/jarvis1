@@ -1,0 +1,58 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg: #0c0c0c;
+  --surface: #141414;
+  --border: #222222;
+  --text: #e8e8e0;
+  --dim: #9a9a92;
+  --muted: #555555;
+}
+
+* {
+  box-sizing: border-box;
+  padding: 0;
+  margin: 0;
+}
+
+html,
+body {
+  max-width: 100vw;
+  overflow-x: hidden;
+  background: var(--bg);
+  color: var(--text);
+}
+
+body {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+::selection {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+/* Section dividers */
+.section-rule {
+  border: none;
+  border-top: 1px solid var(--border);
+  margin: 3rem 0;
+}
+
+/* Prose */
+.prose-raven p {
+  color: var(--dim);
+  line-height: 1.75;
+  margin-bottom: 1rem;
+}
+
+.prose-raven p:last-child {
+  margin-bottom: 0;
+}
